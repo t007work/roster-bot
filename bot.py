@@ -108,16 +108,29 @@ registered_chats = load_chat_ids()
 
 # ── GOOGLE SHEETS CSV FETCH ───────────────────────────────────────────────────
 def get_tab_gids(sheet_id):
-    url  = f"https://spreadsheets.google.com/feeds/worksheets/{sheet_id}/public/basic?alt=json"
+    import re
+    # The old feeds API (spreadsheets.google.com/feeds) was deprecated by Google.
+    # We now parse the HTML view of the public sheet to discover tab names + GIDs.
+    url  = f"https://docs.google.com/spreadsheets/d/{sheet_id}/htmlview"
     resp = requests.get(url, timeout=15)
     resp.raise_for_status()
-    data = resp.json()
+    text = resp.text
+
     tabs = []
-    for entry in data.get("feed", {}).get("entry", []):
-        title = entry["title"]["$t"]
-        link  = next(l["href"] for l in entry["link"] if l["rel"] == "self")
-        gid   = link.split("/")[-1]
-        tabs.append({"name": title, "gid": gid})
+    seen = set()
+    # Sheet tabs appear as anchor links: href="...#gid=NNN">TabName<
+    for m in re.finditer(r'#gid=(\d+)[^>]*>([^<]+)<', text):
+        gid  = m.group(1)
+        name = m.group(2).strip()
+        if gid not in seen and name:
+            seen.add(gid)
+            tabs.append({"name": name, "gid": gid})
+
+    if not tabs:
+        # Fallback: single sheet, gid=0
+        logger.warning("Could not parse tab list from HTML; falling back to gid=0")
+        tabs = [{"name": "Sheet1", "gid": "0"}]
+
     return tabs
 
 def get_current_month_tab(tabs):
