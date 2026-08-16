@@ -108,30 +108,79 @@ registered_chats = load_chat_ids()
 
 # ── GOOGLE SHEETS CSV FETCH ───────────────────────────────────────────────────
 def get_tab_gids(sheet_id):
-    import re
-    # The old feeds API (spreadsheets.google.com/feeds) was deprecated by Google.
-    # We now parse the HTML view of the public sheet to discover tab names + GIDs.
-    url  = f"https://docs.google.com/spreadsheets/d/{sheet_id}/htmlview"
-    resp = requests.get(url, timeout=15)
-    resp.raise_for_status()
-    text = resp.text
+    import re, urllib.parse
 
+    _headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0"}
     tabs = []
     seen = set()
-    # Sheet tabs appear as anchor links: href="...#gid=NNN">TabName<
-    for m in re.finditer(r'#gid=(\d+)[^>]*>([^<]+)<', text):
-        gid  = m.group(1)
-        name = m.group(2).strip()
-        if gid not in seen and name:
-            seen.add(gid)
-            tabs.append({"name": name, "gid": gid})
 
-    if not tabs:
-        # Fallback: single sheet, gid=0
-        logger.warning("Could not parse tab list from HTML; falling back to gid=0")
-        tabs = [{"name": "Sheet1", "gid": "0"}]
+    # ── Method 1: Parse the /edit page bootstrap JSON (most reliable)
+    # Google embeds all sheet titles + IDs as ["Title",null,GID,...] in a JS blob.
+    try:
+        resp = requests.get(
+            f"https://docs.google.com/spreadsheets/d/{sheet_id}/edit",
+            timeout=15, headers=_headers
+        )
+        if resp.status_code == 200:
+            text = resp.text
+            # Pattern: ["Sheet Name",null,<numeric GID>,
+            for m in re.finditer(r'\["([^"]{1,60})",null,(\d{5,12})', text):
+                name, gid = m.group(1).strip(), m.group(2)
+                if gid not in seen and name:
+                    seen.add(gid)
+                    tabs.append({"name": name, "gid": gid})
+    except Exception as e:
+        logger.warning(f"/edit parse failed: {e}")
 
-    return tabs
+    if tabs:
+        logger.info(f"Tab discovery via /edit: {[t['name'] for t in tabs]}")
+        return tabs
+
+    # ── Method 2: Parse /htmlview anchor links
+    try:
+        resp = requests.get(
+            f"https://docs.google.com/spreadsheets/d/{sheet_id}/htmlview",
+            timeout=15, headers=_headers
+        )
+        if resp.status_code == 200:
+            for m in re.finditer(r'#gid=(\d{4,12})[^>]*>\s*([^<\s][^<]{0,58}?)\s*<', resp.text):
+                gid, name = m.group(1), m.group(2).strip()
+                if gid not in seen and name and name.isprintable():
+                    seen.add(gid)
+                    tabs.append({"name": name, "gid": gid})
+    except Exception as e:
+        logger.warning(f"/htmlview parse failed: {e}")
+
+    if tabs:
+        logger.info(f"Tab discovery via /htmlview: {[t['name'] for t in tabs]}")
+        return tabs
+
+    # ── Method 3: Probe common month-name formats via sheet= export
+    logger.warning("HTML parse found no tabs — probing month-name candidates")
+    now = datetime.now()
+    abbr = now.strftime("%b")
+    year = str(now.year)
+    candidates = [
+        f"{abbr.upper()} {year}",              # AUG 2026
+        f"{abbr} {year}",                      # Aug 2026
+        f"{now.strftime('%B')} {year}",        # August 2026
+        f"{now.strftime('%B').upper()} {year}", # AUGUST 2026
+        f"{abbr.upper()}{year}",               # AUG2026
+        f"{abbr}{year}",                       # Aug2026
+    ]
+    for name in candidates:
+        try:
+            url = (f"https://docs.google.com/spreadsheets/d/{sheet_id}"
+                   f"/export?format=csv&sheet={urllib.parse.quote(name)}")
+            r = requests.get(url, timeout=10, headers=_headers)
+            if r.status_code == 200 and len(r.text) > 20:
+                logger.info(f"Found sheet by name probe: '{name}'")
+                tabs.append({"name": name, "gid": name})  # name used as gid for export
+                break
+        except Exception:
+            continue
+
+    return tabs if tabs else [{"name": "Sheet1", "gid": "Sheet1"}]
 
 def get_current_month_tab(tabs):
     now        = datetime.now()
@@ -143,9 +192,14 @@ def get_current_month_tab(tabs):
             return tab
     return tabs[-1] if tabs else None
 
-def fetch_sheet_as_rows(sheet_id, gid=0):
-    import csv, io
-    url  = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+def fetch_sheet_as_rows(sheet_id, gid):
+    import csv, io, urllib.parse
+    # gid may be a numeric ID (from HTML parsing) or a sheet name (from name probing)
+    if str(gid).isdigit():
+        param = f"gid={gid}"
+    else:
+        param = f"sheet={urllib.parse.quote(str(gid))}"
+    url  = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&{param}"
     resp = requests.get(url, timeout=15)
     resp.raise_for_status()
     return list(csv.reader(io.StringIO(resp.text)))
